@@ -1,242 +1,231 @@
-# 玄武商城（Xuanwu Shop）
+# MODA MART — O2O 商场全栈（Next.js 15 + FastAPI + AI 客服 / 导购）
 
-一个前后端分离的 **B2C 单商家自营商城 MVP**（形态对标京东），覆盖「浏览 → 加购 → 下单 → 管理」完整闭环。后端 FastAPI + PostgreSQL，前端 Vue 3；业务口径、接口契约、代码审查结论均沉淀在 `docs/`，可被自动化验证。
-
-> 范围边界见 `docs/PRD.md`：**做** 商品浏览/搜索、SPU+SKU 多规格、购物车、下单（模拟支付）、订单管理、收货地址、超时自动取消/自动确认、后台商品/分类/订单管理、图片上传、JWT 鉴权。**不做** 真实支付、退款售后、优惠券、评价、物流轨迹、多商家、推荐算法等。
+按《MODA MART 全栈 + AI 客服导购开发提示词包》落地的现代商场项目：**极简瑞士网格商城**（纯白底、冷灰卡片、钴蓝主色）+ **pgvector 检索** + **Tool-Calling AI 导购 Agent** + **SSE 流式对话**。
+后端 FastAPI（Python 3.12，异步）；前端 Next.js 15 App Router；中间件（PostgreSQL 16 + pgvector、Redis 7、Meilisearch、RabbitMQ 3、MinIO、Nginx）由 `docker-compose.yml` 一键编排。
+另提供 **`/admin` 运营后台**（工作台、商品/SKU、门店库存、订单、门店、AI 知识库、客服工单），复用同一套 FastAPI 与 Next.js 仓库（见「八、运营后台」）。
 
 ## 页面预览
 
-| 首页 | 商品详情 |
+| 首页（1:1 设计稿） | 商品详情 |
 |---|---|
-| ![首页](docs/screenshots/01-home.png) | ![商品详情](docs/screenshots/03-product-detail.png) |
-| **商品列表** | **购物车** |
-| ![商品列表](docs/screenshots/02-products.png) | ![购物车](docs/screenshots/04-cart.png) |
+| ![首页](docs/screenshots/01-home.png) | ![商品详情](docs/screenshots/02-product.jpg) |
 
-更多截图见 `docs/screenshots/`。
-
----
-
-## 一、功能与角色
-
-### 角色矩阵（四层 + 游客）
-
-| 角色 | `role` 值 | 权限 |
-|---|---|---|
-| 游客 | — | 浏览、搜索、看详情 |
-| 买家（C 端） | `customer` | 购物全流程 + 收货地址 |
-| 商家（B 端） | `merchant` | 商品管理、上下架、我的订单（需入驻审核通过） |
-| 管理员（A 端） | `admin` | 商品/分类/订单管理、发货、图片上传 |
-| 超级管理员 | `super_admin` | 管理员管理 + 商家入驻审核（超管独占） |
-
-### 核心业务能力
-
-- **商品**：多级分类（≤3 级，防成环）、SPU+SKU 多规格、关键词搜索（转义通配符）、价格/库存筛选、销量排序
-- **购物车**：游客本地加购、登录后自动并入服务端、库存实时校验、失效标记
-- **下单**：幂等（`ON CONFLICT DO NOTHING`）、条件更新扣库存防超卖、地址快照、订单号由自增 id 派生
-- **订单状态机**：`pending → paid → shipped → completed`，`pending → cancelled`（手动/超时），全程条件更新保证幂等
-- **支付**：模拟支付（`POST /orders/{id}/pay` 直接改状态，无真实网关）
-- **后台任务**：订单超时自动取消（回滚库存）、发货超时自动确认收货
-- **智能客服**：LangGraph 状态图驱动，查订单/物流/商品/政策 + 转人工工单，SSE 流式
-
-### 智能客服（LangGraph）
-
-C 端右下角「客服小玄」，按「分类 → 查事实 → 生成 → 转人工」的状态图运行。
-
-- **图结构**：`classify` → 条件边分流到 `query_order` / `query_logistics` / `search_product` / `retrieve_policy` → `generate` → 命中人工条件走 `handoff`。用图而不是链，是因为四类查询互斥，且存在「查不到 → 转人工」的回退路径，链式编排表达不了。
-- **事实与措辞分离**：订单、金额、库存、政策条文全部由工具和静态知识库产出，模型只组织语言；模型故障自动降级为内置规则话术（`mode=rule`），客服不会失联。
-- **越权防护**：订单查询强制 `user_id + order_no` 双条件，单号猜对了也查不到别人的单；工具只读，退款/改地址/赔偿一律转人工。
-- **转人工**：投诉与情绪词、政策未命中、模型无把握时写入 `support_tickets` 并回传工单号。
-- **流式**：`POST /api/v1/support/chat` 返回 SSE，事件 `meta / intent / tool / policy / token / handoff / done`，前端按 token 做打字机。
-- **会话**：暂存内存（单机演示），换 Redis 或落表即可，事件协议不变。
-- **可选模型**：`SUPPORT_LLM_API_KEY` 留空走规则引擎；填任意 OpenAI 兼容服务的 Key（DeepSeek / 通义 / OpenAI）即切真实模型，代码零改动。
-
----
-
-## 二、技术栈
-
-| 层 | 技术 |
+| 商场门店导览 `/stores` | AI Concierge 抽屉（空状态） |
 |---|---|
-| 后端 | FastAPI 0.115 · SQLAlchemy 2.0 · Alembic · Pydantic v2 · PyJWT · bcrypt · psycopg3 |
-| 数据库 | PostgreSQL（16+，开发环境实测 18.6） |
-| 前端 | Vue 3.5 · Vite 6 · Element Plus · Pinia · Vue Router 4 · axios（纯 JavaScript，无 TS） |
-| 运行时 | Python 3.12 / Node.js 18+ |
+| ![门店](docs/screenshots/03-stores.jpg) | ![AI 抽屉](docs/screenshots/04-ai-drawer.jpg) |
+
+| AI 导购：SSE 流式 + 商品卡片（一键加购） | 购物袋抽屉 |
+|---|---|
+| ![AI 导购](docs/screenshots/05-ai-product-cards.jpg) | ![购物袋](docs/screenshots/06-cart-drawer.jpg) |
+
+| 结算页 `/checkout` | 订单追踪：自提核销码 + 二维码 |
+|---|---|
+| ![结算](docs/screenshots/07-checkout.jpg) | ![核销码](docs/screenshots/09-order-pickup.jpg) |
+
+| 待支付订单（15 分钟倒计时） | 我的订单 |
+|---|---|
+| ![待支付](docs/screenshots/08-order-pending.jpg) | ![订单列表](docs/screenshots/10-orders.jpg) |
+
+| 运营后台工作台 | 商品管理 |
+|---|---|
+| ![工作台](docs/screenshots/admin-02-dashboard.png) | ![商品管理](docs/screenshots/admin-03-products.png) |
+
+| 商品编辑（SKU / 标签） | 订单详情（自提核销 / 完成配送） |
+|---|---|
+| ![商品编辑](docs/screenshots/admin-04-product-edit.png) | ![订单详情](docs/screenshots/admin-08-order-detail.png) |
 
 ---
 
-## 三、项目结构
+## 一、技术栈
+
+| 层 | 选型 |
+|---|---|
+| 前端 `apps/web` | Next.js 15 (App Router) · TypeScript · Tailwind CSS v4 · shadcn/ui（Radix）· Zustand · TanStack Query · lucide-react · `openapi-typescript` 类型同步 |
+| 后端 `apps/api` | FastAPI · SQLAlchemy 2.0 Async (`asyncpg`) · Alembic · Pydantic v2 · uv 管理依赖（`uv.lock`） |
+| Worker `apps/worker` | 独立 `aio-pika` 消费者进程，复用 `apps/api` 的 models / services / jobs |
+| 数据库 | PostgreSQL 16 + `pgvector`（一库两用：业务表 + `ProductEmbedding` / `KnowledgeDoc` 向量表，HNSW 余弦索引） |
+| 缓存 / 限流 / 会话 | Redis 7（AOF）：首页与类目缓存 TTL 300s、Lua 滑动窗口限流、库存分布式锁、AI 会话记忆（最近 10 轮，24h） |
+| 搜索 | Meilisearch：`products` / `stores` 两个索引，中英文容错搜索 + 分面过滤，同时作为 AI 导购的关键词召回源 |
+| 消息队列 | RabbitMQ 3（Management 15672）：`order.delayed` 死信延迟队列 → `order.cancel`；`pickup.code`；`catalog.reindex` |
+| 对象存储 | MinIO：公共读桶 `moda-assets`，商品图与 Hero 图，预签名上传接口 |
+| 网关 | Nginx：`/` → web:3000，`/api/*` → api:8000，`/assets/*` → minio:9000；`/api/ai/chat` 关闭缓冲（`proxy_buffering off`） |
+
+## 二、目录结构
 
 ```
-xuanwu/
-├── backend/
-│   ├── app/
-│   │   ├── api/v1/           # 路由层：auth / categories / products / cart / addresses
-│   │   │   │                 #        / orders / merchant / support
-│   │   │   │                 #        + admin/（商品、分类、订单、上传、商家审核、管理员）
-│   │   │   └── deps.py       # 依赖注入：四层鉴权（get_current_user/admin/super_admin/merchant）
-│   │   ├── schemas/          # Pydantic 请求/响应模型（入参校验）
-│   │   ├── services/         # 业务逻辑与事务（下单、库存、状态机、认证…）
-│   │   ├── support/          # 智能客服：LangGraph 图 / 工具 / 政策库 / LLM 适配 / SSE 编排
-│   │   ├── repositories/     # 数据访问（UserRepository）
-│   │   ├── models/           # SQLAlchemy ORM
-│   │   ├── core/             # security(JWT/bcrypt) / errors(错误码) / logging / scheduler / money
-│   │   ├── config.py         # 环境变量（pydantic-settings）
-│   │   └── main.py           # FastAPI 入口（CORS、异常处理器、静态挂载、调度器）
-│   ├── alembic/              # 数据库迁移（PostgreSQL）
-│   ├── scripts/              # seed_demo / create_admin / expand_catalog
-│   ├── requirements.txt / pyproject.toml（ruff·mypy·pyright 配置）
-│   └── .env.example
-├── frontend/
-│   ├── src/
-│   │   ├── views/            # C 端 store 视图 + admin/ + merchant/ 管理视图
-│   │   ├── components/       # 通用组件 + store/ 门店组件
-│   │   ├── store/            # Pinia：user / cart
-│   │   ├── api/              # axios 封装 + 接口定义
-│   │   ├── router/           # 路由 + 权限守卫
-│   │   └── utils/            # 金额格式化等
-│   └── vite.config.js        # dev 代理 /api、/static → 127.0.0.1:8000
-└── docs/                     # PRD / API-CONTRACT / 代码审查报告
+.
+├── apps/
+│   ├── web/                     # Next.js 15 前端
+│   │   ├── src/app/(site)/      # 商城前台：/ /category/[slug] /offers /search /products/[slug] /stores /signin /checkout /orders /orders/[orderNo]
+│   │   ├── src/app/admin/       # 运营后台：/admin/login 与 (panel) 下的工作台 / 商品 / 库存 / 订单 / 门店 / 知识库 / 工单
+│   │   ├── src/components/      # layout(site-header/footer) home/hero products/* cart/* ai/ai-concierge admin/* ui/(shadcn)
+│   │   ├── src/hooks/ src/store/ src/lib/   # use-me / use-admin-me / use-cart / cart+ai(zustand) / api.ts / admin.ts / api-types.ts(openapi-typescript)
+│   │   └── Dockerfile
+│   ├── api/                     # FastAPI
+│   │   ├── app/core/            # config / db / security(JWT Access+Refresh) / redis / rate_limit / messaging / storage / exceptions
+│   │   ├── app/models/ schemas/ # ORM（含 pgvector 向量表）与 Pydantic DTO
+│   │   ├── app/modules/         # auth / admin / catalog / cart_order / search / ai / assets / system
+│   │   ├── app/seed.py          # 一键初始化：门店、商品、库存、FAQ、演示账号、后台管理员/运营、向量、搜索索引、MinIO 图片
+│   │   ├── scripts/smoke.py     # 端到端冒烟（商城 + AI 导购/客服，27 项）
+│   │   ├── scripts/admin_smoke.py # 运营后台冒烟（权限隔离 / CRUD / 库存 / 订单 / 索引同步，70 项）
+│   │   ├── alembic/             # 3 个版本：初始 schema（含 HNSW） / orders.shipping_fee / users.role + products.is_active
+│   │   └── seed_assets/         # 商品图 16 张 + Hero 2 张（seed 时上传 MinIO）
+│   └── worker/main.py           # RabbitMQ 消费者：关单 / 自提码 / 重建索引
+├── docker/postgres/init.sql     # CREATE EXTENSION IF NOT EXISTS vector
+├── docker-compose.yml           # 中间件一键起；--profile full 追加 api/worker/web/nginx
+├── nginx.conf
+├── .env.example
+└── docs/screenshots/
 ```
 
-**分层约定**：请求进入 `api`（鉴权 + 参数）→ 调 `services`（业务 + 事务）→ 经 `repositories` 访问 `models`。响应统一走 `schemas` + `core/responses.py` 的信封格式。
+## 三、快速开始（本地开发）
 
----
+> 约定：Python 虚拟环境使用 `D:\python\python312`（Python 3.12.10）创建；Docker Desktop 需已手动启动。
 
-## 四、快速开始
+### 1. 中间件与配置
 
-### 前置要求
-
-- **Python 3.12**（Windows 若 `python` 被商店占位，用 `py -3.12`）
-- **Node.js 18+**
-- **PostgreSQL 16+**（先建空库，例如 `xuanwu`）
-
-### 1. 后端
-
-```bash
-cd backend
-
-python3.12 -m venv .venv
-./.venv/Scripts/python.exe -m pip install -r requirements.txt   # Windows
-
-cp .env.example .env          # 编辑 DATABASE_URL、JWT_SECRET_KEY
-
-./.venv/Scripts/python.exe -m alembic upgrade head              # 建表
-
-# 可选：灌演示数据（8 大类商品）+ 创建超管
-./.venv/Scripts/python.exe -m scripts.seed_demo
-./.venv/Scripts/python.exe -m scripts.create_admin <邮箱> <密码>
-
-./.venv/Scripts/python.exe -m uvicorn app.main:app --reload --port 8000
+```powershell
+# 仓库根目录
+copy .env.example .env          # 默认值即可跑通本地开发；填 LLM_API_KEY 后 AI 切换为真实模型
+docker compose up -d            # postgres / redis / meilisearch / rabbitmq / minio + minio-init(建桶)
 ```
 
-启动后：接口文档 `http://127.0.0.1:8000/docs`（非生产）、健康检查 `http://127.0.0.1:8000/healthz`。
+### 2. 后端（FastAPI + Worker）
 
-### 2. 前端
+```powershell
+cd apps\api
+D:\python\python312\python.exe -m venv .venv
+uv sync --python D:\python\python312\python.exe     # 或 .venv\Scripts\python.exe -m pip install -e . 的等价依赖
+.\.venv\Scripts\python.exe -m alembic upgrade head   # 建表 + 启用 vector + HNSW 索引
+.\.venv\Scripts\python.exe -m app.seed               # 8 门店 / 16 商品 / 15 条 FAQ / 向量 / Meilisearch / MinIO（幂等）
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000
 
-```bash
-cd frontend
+# 另开一个终端：Worker（延迟关单 / 自提码 / 重建索引）
+cd apps
+.\api\.venv\Scripts\python.exe -m worker.main
+```
+
+- Swagger：http://127.0.0.1:8000/api/docs ｜ 健康检查：`GET /api/health`
+- 演示账号（商城顾客）：`demo@modamart.shop` / `moda12345`
+- 后台账号（seed 初始化）：管理员 `admin@modamart.shop` / `moda-admin-123`；运营 `operator@modamart.shop` / `moda-operator-123`
+- 一键冒烟（API 与 Worker 均已启动时）：`cd apps\api && .\.venv\Scripts\python.exe -m scripts.smoke`（27 项全过）与 `scripts.admin_smoke`（70 项全过）
+
+### 3. 前端
+
+```powershell
+cd apps\web
 npm install
-npm run dev        # http://localhost:5173，/api、/static 已代理到 8000
+npm run dev        # http://localhost:3000（/api、/assets 由 next.config.ts rewrites 代理到 8000 / 9000）
+# 商城前台 http://localhost:3000 ｜ 运营后台 http://localhost:3000/admin
 ```
 
-打开 `http://localhost:5173`：游客浏览；注册/登录走完整闭环；管理端 `/admin`、商家端 `/merchant`。
+生产构建：`npm run build`（standalone 输出）｜ 同步接口类型：`npm run gen:api`（从 `http://127.0.0.1:8000/api/openapi.json` 生成 `src/lib/api-types.ts`）。
 
----
+### 4. 一键全栈（可选，走 Nginx 80）
 
-## 五、环境变量（`backend/.env`）
+```powershell
+docker compose --profile full up -d --build   # 额外启动 api / worker / web / nginx
+```
+
+打开 http://localhost（运营后台 http://localhost/admin）。Nginx 对 `/api/ai/chat` 关闭了缓冲，SSE 逐字输出；生产环境（`APP_ENV=prod`）必须替换 `JWT_SECRET_KEY`。
+
+## 四、环境变量（`.env`）
 
 | 变量 | 说明 | 默认 |
 |---|---|---|
-| `APP_ENV` | `dev` / `prod` | `dev` |
-| `DEBUG` | 调试开关 | `true` |
-| `DATABASE_URL` | PostgreSQL 连接串（**必填**） | 无 |
-| `JWT_SECRET_KEY` | 签名密钥，**生产必改** | `change-me-in-production` |
-| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | 凭证有效期（分钟） | `1440` |
-| `CORS_ORIGINS` | 允许的跨域来源（逗号分隔） | `localhost:5173` |
-| `ORDER_EXPIRE_JOB_ENABLED` | 是否开启订单超时任务 | `false` |
-| `ORDER_EXPIRE_MINUTES` / `ORDER_AUTO_CONFIRM_DAYS` | 超时取消 / 自动确认时长 | `30` / `15` |
+| `DATABASE_URL` | PostgreSQL 连接串（asyncpg） | `postgresql+asyncpg://moda:moda@127.0.0.1:5432/moda_mart` |
+| `EMBEDDING_DIM` | 向量维度，必须与 Embedding 模型一致（`text-embedding-3-small`=1536，`text-embedding-v3`=1024） | `1536` |
+| `REDIS_URL` / `MEILI_HOST` / `MEILI_MASTER_KEY` / `RABBITMQ_URL` | 中间件地址 | 本机默认值 |
+| `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET` | 对象存储；默认镜像为 Bitnami 打包的 MinIO（`bitnamilegacy/minio:latest`，官方 `minio/minio` 在部分网络被拒） | `127.0.0.1:9000` / `moda-assets` |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 任意 OpenAI 兼容端点（OpenAI / DeepSeek / 通义千问 / Gemini） | 留空 = 规则模式 |
+| `EMBEDDING_MODEL` / `EMBEDDING_MOCK` | `auto`：未配 Key 时自动用 Mock Embedding（确定性哈希向量）；`true`/`false` 强制 | `auto` |
+| `JWT_SECRET_KEY` | 生产必须替换（`prod` 下用默认值直接拒绝启动） | `change-me-in-production` |
+| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` / `JWT_REFRESH_TOKEN_EXPIRE_DAYS` | Access 15 分钟 / Refresh 7 天（均为 httpOnly Cookie） | `15` / `7` |
+| `ORDER_CANCEL_DELAY_SECONDS` | 未支付自动关单延迟消息 TTL | `900`（15 分钟） |
+| `RATE_LIMIT_LOGIN_PER_MINUTE` / `RATE_LIMIT_AI_CHAT_PER_MINUTE` | Redis Lua 滑动窗口限流 | `10` / `20` |
+| `AI_SESSION_MAX_TURNS` / `AI_SESSION_TTL_SECONDS` | AI 会话记忆保留轮数与 TTL | `10` / `86400` |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | seed 初始化的后台管理员账号（admin 全量权限） | `admin@modamart.shop` / `moda-admin-123` |
+| `OPERATOR_EMAIL` / `OPERATOR_PASSWORD` | seed 初始化的运营账号（日常运营；门店写操作、删除仅 admin） | `operator@modamart.shop` / `moda-operator-123` |
 
-> `APP_ENV=prod` 时：使用默认 `JWT_SECRET_KEY` 会**直接拒绝启动**；`/docs` 关闭；认证 cookie 自动加 `Secure`。
+> 没有 `LLM_API_KEY` 也能完整演示：Embedding 自动走 Mock，对话走本地规则 Agent（同样输出 `tool_status / delta / cards / done` 事件）。
+> 填入 Key 即自动切换为真实模型的 Tool-Calling 流式对话，前端零改动。DeepSeek 无 Embedding 接口，可单独把 `EMBEDDING_*` 指向通义/OpenAI；换 `EMBEDDING_DIM` 后需重建迁移索引并重跑 `app.seed`。
 
----
+## 五、AI 客服与导购引擎（`apps/api/app/modules/ai/`）
 
-## 六、响应结构与错误码
+- **Tool-Calling Agent**：OpenAI SDK 异步流式；系统提示词明确禁止编造价格/库存/楼层/订单，事实必须来自工具返回值。
+- **5 个工具**（`tools.py`）：
+  - `recommend_products(query, max_price, category, pickup_only)`：pgvector 余弦检索 + Meilisearch 关键词 RRF 融合，再 JOIN `StoreInventory` 只返回**真实有货**商品；
+  - `search_mall_stores(floor, keyword)`：楼层（一楼 = Ground Floor … 四楼 = Level 3）与品牌/品类关键词；
+  - `search_mall_policy(question)`：`KnowledgeDoc` 向量 RAG（停车收费、充电桩、营业时间、自提核销、7 天退换、发票…）；
+  - `get_user_order_status(order_no)`：用户身份只取自 JWT，绝不信任模型入参；未登录返回 `AUTH_REQUIRED` 引导登录；
+  - `create_support_ticket(issue_summary, contact_info)`：投诉 / 无法处理时建工单并返回工单号。
+- **SSE 事件协议（`POST /api/ai/chat`，`text/event-stream`）**：
 
-所有接口（含错误）统一信封：
-
-```json
-{ "code": 0, "message": "ok", "data": {} }
-```
-
-铁律：`HTTP 2xx ⟺ code == 0`，不允许「HTTP 200 + 业务错误码」。
-
-| code | HTTP | 含义 |
+| event | data | 前端 |
 |---|---|---|
-| `0` | 200 | 成功 |
-| `40001` | 400 | 参数校验失败 |
-| `40002` | 400 | 参数逻辑冲突 |
-| `40100` | 401 | 未登录 |
-| `40101` | 401 | 凭证无效或已过期 |
-| `40300` | 403 | 权限不足 |
-| `40400` | 404 | 资源不存在（归属校验失败也用它，防枚举） |
-| `40900` | 409 | 资源已存在 |
-| `40901` | 409 | 库存不足 |
-| `40902` | 409 | 当前状态不支持该操作 |
-| `40903` | 409 | 重复提交（幂等键冲突） |
-| `50000` | 500 | 服务器内部错误 |
+| `meta` | `{session_id, mode, logged_in, product}` | 记录会话、显示模式 |
+| `tool_status` | `{tool, label}` | 气泡顶部加载胶囊「正在检索商品并核对门店实时库存…」 |
+| `delta` | `{text}` | 逐字追加（打字机） |
+| `cards` | `{type: product_cards \| store_cards \| order_card, ...}` | 渲染商品/门店/订单富卡片，商品卡可一键加购 |
+| `done` | `{session_id, mode}` | 结束态 |
 
-完整字段级契约见 `docs/API-CONTRACT.md`（权威性高于 PRD）。
+- **会话记忆**：Redis List `mm:ai:session:{id}:messages`（最近 10 轮，24h），Redis 不可用时降级进程内字典；`DELETE /api/ai/sessions/{id}` 清空。
+- **降级**：模型调用失败自动切规则 Agent；未配 Key 直接规则模式（`meta.mode = "rule"`，抽屉标题旁显示 `rule` 标记）。
+- **安全**：`/api/ai/chat` 限流 20 次/分钟；查询订单等私有数据只认 JWT。
 
----
+## 六、异步任务（Worker）
 
-## 七、认证
+| 队列 | 触发 | 处理 |
+|---|---|---|
+| `order.cancel` | 下单写入 `order.delayed`（消息 TTL=15 分钟）→ 到期死信到 `moda.dlx` → `order.cancel` | 仍为 `pending_payment` 则置 `cancelled` 并释放 `reserved_stock`；已支付/已取消跳过（幂等） |
+| `pickup.code` | 支付成功（只对自提订单） | 生成 6 位自提核销码写回订单（前端订单页轮询自动出现） |
+| `catalog.reindex` | 商品 / FAQ 变更 | 重算 Embedding 写入 pgvector + 同步 Meilisearch + 清缓存 |
 
-- 登录 `POST /api/v1/auth/login` 成功后，凭证以 **httpOnly cookie**（`access_token`）下发，前端 JS 读不到、XSS 窃取不了。
-- Cookie 属性：`HttpOnly; SameSite=Lax; Path=/`（生产 HTTPS 自动加 `Secure`）。
-- 后端同时兼容 `Authorization: Bearer <token>`（curl / 脚本调试用）。
-- 改密、封禁账号会令已签发凭证**立即失效**（`token_version` 机制），需重新登录。
+RabbitMQ 不可用时 API 进程内兜底（`asyncio.create_task` 定时关单 / 同步生成核销码 / 进程内重建索引），不阻塞主流程。
+说明：同一队列的消息 TTL 相同时到期顺序与入队顺序一致，这正是「统一 15 分钟关单」的场景；若未来出现不同 TTL 混用，应拆成多个固定 TTL 的队列。
 
----
+## 七、验证
 
-## 八、数据库与迁移
+> 本机若开启了系统代理，先让本地地址绕过代理，避免 `httpx` 被代理劫持出现 502 / 超时：`$env:NO_PROXY = "127.0.0.1,localhost"; $env:no_proxy = "127.0.0.1,localhost"`（`admin_smoke` 已内置 `trust_env=False`；`smoke.py` 未改请求方式，运行前设置该环境变量即可）。
 
-- 仅支持 PostgreSQL，连接串由 `DATABASE_URL` 注入，缺省会启动失败。
-- Alembic 管理 schema：
-
-```bash
-./.venv/Scripts/python.exe -m alembic upgrade head   # 升级到最新
-./.venv/Scripts/python.exe -m alembic current        # 查看当前版本
-./.venv/Scripts/python.exe -m alembic downgrade -1   # 回退一步
+```powershell
+cd apps\api
+.\.venv\Scripts\python.exe -m scripts.smoke        # 商城 + AI 冒烟，27 项
+.\.venv\Scripts\python.exe -m scripts.admin_smoke  # 运营后台冒烟，70 项
 ```
 
-新增字段/表请**新建迁移**（`alembic revision -m "..."`），不要改写已应用的历史迁移。
+- `smoke`：健康检查/首页、Meilisearch 容错搜索、登录 Cookie、超库存 409、幂等下单、库存预占/扣减、支付、Worker 异步自提码、自提核销与错误码拒绝、延迟队列→死信→Worker 关单并释放库存、AI 推荐（真实卡片、价格过滤、有货）、多楼层门店查询与多轮追问、FAQ RAG、未登录查单引导登录/登录后返回本人订单、转人工工单、限流 429 —— 共 27 项。
+- `admin_smoke`：匿名 401 / 顾客 403 / 管理员与运营 200、工作台概览、商品新建/编辑/上下架/删除与 slug 冲突、改商品后 Meilisearch 与 pgvector 异步同步、下架后前台详情/列表/加购/搜索过滤、库存调整与预占不变量（低于预占 409）、首页缓存即时刷新、订单取消/自提核销（缺码 400 / 错码 409）/配送完成、门店与 FAQ 写操作（运营 403）、FAQ 向量异步重算、工单状态流转、运营权限边界与清理 —— 共 70 项。
 
----
+## 八、运营后台（/admin）
 
-## 九、脚本
+- 入口：`http://localhost:3000/admin`（未登录自动跳 `/admin/login`）；仅 `admin` / `operator` 角色可登录，普通商城账号会被拒绝（403）。
+- 账号：seed 初始化 `admin@modamart.shop`（管理员）与 `operator@modamart.shop`（运营），可通过 `ADMIN_*` / `OPERATOR_*` 环境变量覆盖；登录页的本地演示账号提示仅在开发模式显示。
+- 权限：角色不写入 JWT，`get_current_admin` 每次请求查库校验 `role` + `is_active`，降权 / 停用立即生效；`require_admin` 进一步限制门店增删改、商品删除、FAQ 删除仅管理员可执行。
+- 页面（截图见 `docs/screenshots/admin-*.png`）：
 
-| 命令 | 用途 |
+| 页面 | 能力 |
 |---|---|
-| `python -m scripts.seed_demo [--reset]` | 灌演示商品/分类；`--reset` 清空业务表重建（保留用户与地址） |
-| `python -m scripts.create_admin <邮箱> <密码>` | 创建超级管理员 |
-| `python -m scripts.expand_catalog` | 商品目录扩充到 100 件并指向本地静态图 |
-| `python -m scripts.create_support_tables` | 创建客服工单表（幂等） |
-| `python -m scripts.check_support` | 客服模块冒烟自检：意图分类 / 政策检索 / 订单号提取 |
-| `python -m scripts.check_llm` | 检查客服 LLM 配置与连通性（未配 Key 时只打印当前模式） |
+| `/admin` 工作台 | 今日订单 / 营收、待取货（自提）、待完成配送、累计订单 / 营收、在售商品、待处理工单、低库存预警、最近订单 |
+| `/admin/products` 商品管理 | 搜索 / 类目 / 门店 / 上下架筛选、分页、上架 / 下架、删除（仅 admin）、新建与编辑（SKU 列表、初始库存、标签、图片 URL / 预签名上传） |
+| `/admin/inventory` 库存管理 | 门店 × SKU 库存查询、低库存筛选（`?low_stock=1`）、行内调整在库数 |
+| `/admin/orders` 订单管理 | 状态 / 履约方式 / 门店 / 日期 / 关键词检索、详情、取消待支付（释放预占）、自提核销（校验 6 位码）、完成配送 |
+| `/admin/stores` 门店管理 | 门店列表（含商品数）、新建 / 编辑 / 删除面板（写操作仅 admin） |
+| `/admin/knowledge` 知识库 | AI 客服 FAQ 增删改（删除仅 admin），保存后异步重算向量 |
+| `/admin/tickets` 客服工单 | 工单筛选、行内更新状态（待处理 / 处理中 / 已解决） |
 
----
+写操作的一致性钩子（复用现有服务）：
 
-## 十、测试与质量
+- 商品 / SKU 变更 → `invalidate_cache()` 立即清首页与类目缓存 + `catalog.reindex(products)` 异步重算 pgvector 向量并同步 Meilisearch；
+- 门店变更 → 同步 `stores` 索引、清缓存并重算商品文档；删除时移除对应 Meilisearch 文档；
+- 库存调整 → 复用下单库存锁 `lock:inv:{store_id}:{sku_id}` + 行锁，`stock ≥ reserved_stock`，提交后清首页缓存（首页含库存快照）；
+- FAQ 变更 → 先写零向量占位（`embedding NOT NULL`）再异步重算知识库向量；
+- 商品下架（`products.is_active=false`）→ 前台列表 / 详情 / 搜索（Meilisearch `is_active = true` 过滤 + 数据库兜底）/ AI 推荐 / 加购 / 结算统一过滤；历史订单为快照不受影响；
+- 配送订单支付后没有自提码，后台「完成配送」直接 `paid → picked_up`，补齐原先永远停在 `paid` 的缺口。
 
-- 仓库当前**未内置 pytest 测试套件**；接口验收以 `docs/API-CONTRACT.md` 为口径，可在 `/docs` 手动验证。
-- 代码审查结论与修复记录见 `docs/代码审查报告-2026-11-01.md`（Critical/Major/Minor 分级）。
-- 工程约束：金额全程 `Decimal`（禁 float）、订单状态条件更新（天然幂等）、越权一律 404、上传校验魔数 + 分块限流。
+## 九、常见问题
 
----
-
-## 十一、文档索引
-
-| 文档 | 内容 |
-|---|---|
-| `docs/PRD.md` | 产品需求与业务口径 |
-| `docs/API-CONTRACT.md` | 接口字段、类型、错误码（冲突时以它为准） |
-| `docs/代码审查报告-2026-11-01.md` | 全量代码审查结论 |
+- **`docker desktop start` 后报 `wsl.exe --version: Access is denied`**：Docker Desktop 需手动从开始菜单启动（从受限终端拉起会继承受限上下文，无法访问 WSL）。启动后 `docker compose up -d` 即可。
+- **`minio/minio` 镜像拉取 `denied`**：部分网络下 Docker Hub 拒绝 MinIO 官方仓库；默认改用 Bitnami 打包的同款 MinIO（`bitnamilegacy/minio:latest`，内置 `mc`，参数仍是 `MINIO_ROOT_USER/PASSWORD`）。能拉官方镜像时在 `.env` 设 `MINIO_IMAGE=minio/minio:latest`。
+- **端口冲突**：本机已有 PostgreSQL/Redis 占用 5432/6379 时先停掉本机服务，或修改 `docker-compose.yml` 的宿主端口映射并同步 `.env`。
+- **`alembic.ini` 编码**：Windows 中文环境下 `alembic.ini` 只能写 ASCII，中文说明请放注释之外的文件。

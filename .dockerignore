@@ -1,0 +1,11 @@
+**/.venv
+**/__pycache__
+**/.mypy_cache
+**/.ruff_cache
+**/node_modules
+**/.next
+.git
+.env
+.workbuddy
+docs
+apps/api/static/seed

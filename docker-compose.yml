@@ -1,0 +1,220 @@
+name: moda-mart
+
+# 一键启动全部依赖中间件：            docker compose up -d
+# 连同 api / worker / web / nginx：    docker compose --profile full up -d --build
+#
+# 本地开发（推荐）：只起中间件，api 与 worker 用虚拟环境运行，web 用 next dev 运行。
+# 127.0.0.1 的连接参数写在根目录 .env；容器内通过 environment 覆盖为服务名。
+
+services:
+  # 1. 主数据库 + 向量库（一库两用）
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: moda-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-moda}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-moda}
+      POSTGRES_DB: ${POSTGRES_DB:-moda_mart}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-moda} -d ${POSTGRES_DB:-moda_mart}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # 2. 缓存、分布式锁、限流、AI 会话记忆（AOF 持久化）
+  redis:
+    image: redis:7-alpine
+    container_name: moda-redis
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # 3. 商品与门店全文搜索（毫秒级容错搜索，兼作 AI 导购的关键词检索工具）
+  meilisearch:
+    image: getmeili/meilisearch:latest
+    container_name: moda-meilisearch
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-moda-mart-dev-master-key}
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    ports:
+      - "7700:7700"
+    volumes:
+      - meilidata:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7700/health || wget -q --spider http://127.0.0.1:7700/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # 4. 消息队列：管理台 http://localhost:15672 （moda / moda）
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: moda-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-moda}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-moda}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+
+  # 5. 对象存储：API 9000，控制台 9001
+  #    默认使用 Bitnami 打包的 MinIO（内置 mc，便于初始化桶）；
+  #    官方镜像可用时可在 .env 中设置 MINIO_IMAGE=minio/minio:latest
+  minio:
+    image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
+    container_name: moda-minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-moda}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-moda12345}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # 5b. 一次性初始化：创建公共读桶 moda-assets
+  minio-init:
+    image: ${MINIO_IMAGE:-bitnamilegacy/minio:latest}
+    container_name: moda-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ACCESS_KEY" "$$MINIO_SECRET_KEY" &&
+        mc mb --ignore-existing local/$$MINIO_BUCKET &&
+        mc anonymous set download local/$$MINIO_BUCKET &&
+        echo "bucket $$MINIO_BUCKET is ready (public read)"
+    environment:
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-moda}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-moda12345}
+      MINIO_BUCKET: ${MINIO_BUCKET:-moda-assets}
+    restart: "no"
+
+  # ---------- 应用服务（--profile full） ----------
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    image: moda-mart-api
+    container_name: moda-api
+    profiles: ["full"]
+    env_file: .env
+    environment:
+      APP_ENV: prod
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-moda}:${POSTGRES_PASSWORD:-moda}@postgres:5432/${POSTGRES_DB:-moda_mart}
+      REDIS_URL: redis://redis:6379/0
+      MEILI_HOST: http://meilisearch:7700
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-moda}:${RABBITMQ_PASSWORD:-moda}@rabbitmq:5672/
+      MINIO_ENDPOINT: minio:9000
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: moda-mart-api
+    container_name: moda-worker
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["python", "-m", "worker.main"]
+    env_file: .env
+    environment:
+      APP_ENV: prod
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-moda}:${POSTGRES_PASSWORD:-moda}@postgres:5432/${POSTGRES_DB:-moda_mart}
+      REDIS_URL: redis://redis:6379/0
+      MEILI_HOST: http://meilisearch:7700
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-moda}:${RABBITMQ_PASSWORD:-moda}@rabbitmq:5672/
+      MINIO_ENDPOINT: minio:9000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    image: moda-mart-web
+    container_name: moda-web
+    profiles: ["full"]
+    environment:
+      API_PROXY_URL: http://api:8000
+      ASSETS_PROXY_URL: http://minio:9000
+      NODE_ENV: production
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+
+  # 6. 统一网关：/ -> web，/api/* -> api，/assets/* -> minio
+  nginx:
+    image: nginx:alpine
+    container_name: moda-nginx
+    profiles: ["full"]
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      web:
+        condition: service_started
+      api:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  meilidata:
+  rabbitdata:
+  miniodata:
